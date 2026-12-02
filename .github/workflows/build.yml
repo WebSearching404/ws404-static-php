@@ -36,7 +36,7 @@ on:
         required: false
         default: ''
       spc-ref:
-        description: 'static-php-cli release tag to build with. Empty = latest.'
+        description: 'Optional static-php-cli release tag. Leave empty for the tested builder.'
         required: false
         default: ''
 
@@ -128,19 +128,22 @@ jobs:
       - name: Resolve and fetch static-php-cli
         id: spc
         env:
-          GH_TOKEN: ${{ github.token }}
           SPC_REF_INPUT: ${{ github.event.inputs.spc-ref }}
+          # The Zig toolchain configuration uses the v2 interface.
+          TESTED_SPC_REF: '2.8.5'
+          TESTED_SPC_SHA256: 523ba4279c54c7a377156c0dd3a36adf92ee64b01e9a7f5e9e2ec084b8e458e5
         run: |
           set -euo pipefail
-          ref="$SPC_REF_INPUT"
-          if [ -z "$ref" ]; then
-            ref="$(gh api repos/crazywhalecc/static-php-cli/releases/latest --jq .tag_name)"
-          fi
+          ref="${SPC_REF_INPUT:-$TESTED_SPC_REF}"
+          archive="$RUNNER_TEMP/spc.tar.gz"
           printf 'Using static-php-cli %s\n' "$ref"
           printf 'ref=%s\n' "$ref" >> "$GITHUB_OUTPUT"
-          curl -fsSL --retry 3 -o /tmp/spc.tar.gz \
+          curl -fsSL --retry 3 -o "$archive" \
             "https://github.com/crazywhalecc/static-php-cli/releases/download/${ref}/spc-linux-x86_64.tar.gz"
-          tar -xzf /tmp/spc.tar.gz -C /tmp
+          if [[ "$ref" == "$TESTED_SPC_REF" ]]; then
+            printf '%s  %s\n' "$TESTED_SPC_SHA256" "$archive" | sha256sum -c -
+          fi
+          tar -xzf "$archive" -C /tmp
           chmod +x /tmp/spc
           /tmp/spc --version
 
@@ -163,18 +166,21 @@ jobs:
           ls -l "/lib/ld-musl-$(uname -m).so.1"
 
       - name: Install build prerequisites
+        env:
+          SPC_GITHUB_API_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
           # Print the full report even on success - a doctor that silently "fixed" something
           # unexpected is worth seeing in the log.
-          /tmp/spc doctor --auto-fix
+          bash scripts/with-github-api-access.sh /tmp/spc doctor --auto-fix
 
       - name: Download sources
         env:
           PHP_VERSION: ${{ matrix.php }}
+          SPC_GITHUB_API_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          /tmp/spc download --with-php="$PHP_VERSION" \
+          bash scripts/with-github-api-access.sh /tmp/spc download --with-php="$PHP_VERSION" \
             --for-extensions="$SPC_EXTENSIONS" \
             --prefer-pre-built
 
