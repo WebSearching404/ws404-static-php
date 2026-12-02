@@ -127,7 +127,11 @@ Actions → *Build static PHP* → *Run workflow*.
 |---|---|
 | `php-versions` | JSON array, default `["8.1","8.3","8.4"]` |
 | `release-tag` | **Leave empty to build and verify without publishing.** Set it to publish. |
-| `spc-ref` | `static-php-cli` release to build with; empty = latest |
+| `spc-ref` | Optional builder tag. An empty value selects the tested `static-php-cli` 2.8.5 and verifies its Linux archive against the pinned SHA-256. |
+
+The Zig configuration uses the builder's v2 interface. Version 3.0.0 rejected that configuration before compilation. To evaluate another builder, set `spc-ref` explicitly and leave `release-tag` empty. When adopting a new default, update the tag and archive digest together after the full matrix passes. The builder version is independent of the PHP patch version compiled for each minor.
+
+Setup and source downloads use the job's read-only GitHub token for public release lookups on `api.github.com`. Anonymous requests from hosted runners can exhaust GitHub's shared allowance. The token is available to curl through a temporary host-specific credentials file that is removed when the step exits. The build and its diagnostic uploads run without that file.
 
 `8.1` is not optional: it is the default `php-version` of the fleet's reusable `phpstan.yml`,
 and the plugin headers declare `Requires PHP: 8.1`. The current consumer also accepts 8.3 and 8.4. Use the default to build all three release archives, or supply a subset to check one minor.
