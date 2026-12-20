@@ -1,18 +1,14 @@
 """Validate the downloaded release set and print the existing PHP-BUILT fields."""
 
 import hashlib
-import json
+import os
 from pathlib import Path
 import re
 import sys
 
-minors = json.loads(sys.argv[1])
-if not isinstance(minors, list) or not minors or not all(
-    isinstance(minor, str) and re.fullmatch(r"[0-9]+\.[0-9]+", minor) for minor in minors
-):
-    sys.exit("Invalid PHP version matrix")
-if len(minors) != len(set(minors)):
-    sys.exit("Duplicate PHP version in the matrix")
+from php_matrix import parse_matrix
+
+minors = parse_matrix(sys.argv[1], publishing=True, spc_ref=os.environ.get("SPC_REF_INPUT", ""))
 
 assets = {f"php-{minor}-cli-linux-x86_64.tar.gz": minor for minor in minors}
 expected = set(assets) | {name + ".version" for name in assets}
