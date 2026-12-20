@@ -129,9 +129,11 @@ Actions → *Build static PHP* → *Run workflow*.
 | `release-tag` | **Leave empty to build and verify without publishing.** Set it to publish. |
 | `spc-ref` | Optional builder tag. Leave empty to use the pinned and verified Linux archive for each PHP minor. |
 
-**PHP 8.6 trial.** Select `["8.6"]` and leave both other inputs empty. The workflow builds the current 8.6 patch, runs the static ELF, module, Composer and PHPStan checks, then uploads a temporary Actions artifact and version record. Any matrix containing 8.6 is ineligible for publication. A release tag or a different builder override makes the 8.6 job fail before downloading the builder.
+**Build PHP 8.6 alone** with `["8.6"]` and both other inputs empty. This runs the static ELF, module, Composer and PHPStan checks, then uploads a temporary Actions artifact and version record. A release tag is refused for this trial.
 
-The default minors keep static-php-cli 2.8.5. Its Micro patch failed on PHP 8.6.1. Only 8.6 uses the pinned 3.0.1 archive, its Zig class and its CLI package commands. The shared setup action still accepts 8.1, 8.3 and 8.4. When evaluating a new builder for those minors, leave `release-tag` empty and update the pin and digest together only after the full matrix passes.
+**To publish a release with PHP 8.6**, first verify `["8.1","8.3","8.4","8.6"]` with both other inputs empty. Then run the same matrix with a new `release-tag`. The consumer selects one tag for all minors, so the workflow requires exactly these four strings, once each, in any order. It checks the selection before fetching any builder and rechecks the full set and archive records before publication. Each release build produces fresh bytes. Verify the published downloads before changing consumer pins.
+
+Leave `spc-ref` empty whenever 8.6 is combined with another minor. The default minors use static-php-cli 2.8.5. Its Micro patch failed on PHP 8.6.1, so 8.6 uses the pinned 3.0.1 archive and its Zig class. One global override cannot preserve both pins. Dispatches without 8.6 retain their existing defaults and release behavior. Publishing does not update the shared setup action or install PHP on any runner.
 
 Setup and source downloads use the job's read-only GitHub token for public release lookups on `api.github.com`. Anonymous requests from hosted runners can exhaust GitHub's shared allowance. The token is available to curl through a temporary host-specific credentials file that is removed when the step exits. The build and its diagnostic uploads run without that file.
 

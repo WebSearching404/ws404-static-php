@@ -28,7 +28,7 @@ on:
   workflow_dispatch:
     inputs:
       php-versions:
-        description: 'JSON array of PHP minors. Use ["8.6"] for a trial with release-tag and spc-ref empty.'
+        description: 'JSON array of minors. Publishing 8.6 requires ["8.1","8.3","8.4","8.6"] with spc-ref empty.'
         required: false
         default: '["8.1","8.3","8.4"]'
       release-tag:
@@ -129,6 +129,7 @@ jobs:
         id: spc
         env:
           PHP_VERSION: ${{ matrix.php }}
+          PHP_VERSIONS: ${{ github.event.inputs.php-versions }}
           RELEASE_TAG: ${{ github.event.inputs.release-tag }}
           SPC_REF_INPUT: ${{ github.event.inputs.spc-ref }}
           TESTED_SPC_REF: '2.8.5'
@@ -137,9 +138,10 @@ jobs:
           PHP86_SPC_SHA256: 5997fa626bd625b48e677fce87e5be64183b53f3ac8cb3445c8fa187a47dbdc0
         run: |
           set -euo pipefail
+          python3 scripts/php_matrix.py
           if [[ "$PHP_VERSION" == 8.6 ]]; then
-            if [[ -n "$RELEASE_TAG" || "${SPC_REF_INPUT:-$PHP86_SPC_REF}" != "$PHP86_SPC_REF" ]]; then
-              echo "::error::PHP 8.6 is a build-only trial. Leave release-tag and spc-ref empty."
+            if [[ "${SPC_REF_INPUT:-$PHP86_SPC_REF}" != "$PHP86_SPC_REF" ]]; then
+              echo "::error::PHP 8.6 requires the pinned builder. Leave spc-ref empty."
               exit 1
             fi
             TESTED_SPC_REF="$PHP86_SPC_REF"
@@ -369,7 +371,9 @@ jobs:
     needs: build
     # Only when a tag was explicitly supplied. A plain dispatch builds and verifies and
     # publishes NOTHING, so the expensive path can be exercised without minting a release.
-    if: ${{ github.event.inputs.release-tag != '' && !contains(fromJSON(github.event.inputs.php-versions), '8.6') }}
+    # Each build checks the matrix before fetching its builder. The release
+    # metadata check independently enforces the same policy on the downloaded set.
+    if: ${{ github.event.inputs.release-tag != '' }}
     runs-on: ubuntu-24.04
     permissions:
       contents: write
@@ -387,6 +391,7 @@ jobs:
           RELEASE_TAG: ${{ github.event.inputs.release-tag }}
           REPO: ${{ github.repository }}
           PHP_VERSIONS: ${{ github.event.inputs.php-versions }}
+          SPC_REF_INPUT: ${{ github.event.inputs.spc-ref }}
         run: |
           set -euo pipefail
           notes="$(mktemp "$RUNNER_TEMP/php-notes.XXXXXXXX")"

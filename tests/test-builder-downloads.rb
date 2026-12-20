@@ -1,5 +1,6 @@
 require "base64"
 require "digest"
+require "json"
 require "open3"
 require "socket"
 require "tmpdir"
@@ -10,6 +11,7 @@ workflow = YAML.load_file("#{root}/.github/workflows/build.yml")
 step = workflow.fetch("jobs").fetch("build").fetch("steps").find { |s| s["id"] == "spc" }
 config = step.fetch("env")
 raise "missing PHP selection" unless config.fetch("PHP_VERSION") == '${{ matrix.php }}'
+raise "missing matrix input" unless config.fetch("PHP_VERSIONS") == '${{ github.event.inputs.php-versions }}'
 raise "missing release input" unless config.fetch("RELEASE_TAG") == '${{ github.event.inputs.release-tag }}'
 raise "missing builder input" unless config.fetch("SPC_REF_INPUT") == '${{ github.event.inputs.spc-ref }}'
 pinned = config.fetch("TESTED_SPC_REF")
@@ -47,14 +49,24 @@ Dir.mktmpdir do |dir|
     ["8.6", pinned, "", nil, :refuse],
     ["8.6", "", "v-test", nil, :refuse]
   ]
-  cases.each do |php, ref, tag, expected, result|
+  full = %w[8.1 8.3 8.4 8.6]
+  full.each do |php|
+    builder = php == "8.6" ? trial : pinned
+    cases << [php, "", "", builder, :extract, full]
+    cases << [php, "", "v-test", builder, :extract, full]
+    cases << [php, "", "v-test", builder, :mismatch, full]
+    cases << [php, "alternate", "v-test", nil, :refuse, full]
+  end
+  cases << ["8.1", "", "v-test", nil, :refuse, %w[8.1 8.6]]
+  cases.each do |php, ref, tag, expected, result, versions|
     %w[url output env toolchain].each { |file| File.write("#{dir}/#{file}", "") }
     env = config.merge("RUNNER_TEMP" => dir, "GITHUB_OUTPUT" => "#{dir}/output", "GITHUB_ENV" => "#{dir}/env",
                        "PATH" => "#{dir}:#{ENV.fetch("PATH")}", "PHP_VERSION" => php, "RELEASE_TAG" => tag,
+                       "PHP_VERSIONS" => JSON.generate(versions || [php]),
                        "SPC_REF_INPUT" => ref, "SPC_TOOLCHAIN" => workflow.fetch("env").fetch("SPC_TOOLCHAIN"),
                        "TESTED_SPC_SHA256" => expected == pinned && result == :extract ? good : bad,
                        "PHP86_SPC_SHA256" => expected == trial && result == :extract ? good : bad)
-    output, status = Open3.capture2e(env, "bash", "-c", step.fetch("run"))
+    output, status = Open3.capture2e(env, "bash", "-c", step.fetch("run"), chdir: root)
     url = File.read("#{dir}/url").strip
     if result == :refuse
       raise "PHP #{php} must refuse #{ref} #{tag} before download" unless status.exitstatus == 1 && url.empty?
