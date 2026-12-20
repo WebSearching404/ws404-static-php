@@ -8,9 +8,17 @@ require "yaml"
 root = File.expand_path("..", __dir__)
 workflow = YAML.load_file("#{root}/.github/workflows/build.yml")
 step = workflow.fetch("jobs").fetch("build").fetch("steps").find { |s| s["id"] == "spc" }
-pinned = step.fetch("env").fetch("TESTED_SPC_REF")
-raise "expected a pinned builder release" unless pinned.match?(/\A\d+\.\d+\.\d+\z/)
-raise "expected a SHA-256" unless step.fetch("env").fetch("TESTED_SPC_SHA256").match?(/\A[0-9a-f]{64}\z/)
+config = step.fetch("env")
+raise "missing PHP selection" unless config.fetch("PHP_VERSION") == '${{ matrix.php }}'
+raise "missing release input" unless config.fetch("RELEASE_TAG") == '${{ github.event.inputs.release-tag }}'
+raise "missing builder input" unless config.fetch("SPC_REF_INPUT") == '${{ github.event.inputs.spc-ref }}'
+pinned = config.fetch("TESTED_SPC_REF")
+trial = config.fetch("PHP86_SPC_REF")
+raise "expected a pinned v2 builder" unless pinned.match?(/\A2\.\d+\.\d+\z/)
+raise "expected the tested PHP 8.6 builder" unless trial == "3.0.1"
+%w[TESTED_SPC_SHA256 PHP86_SPC_SHA256].each do |key|
+  raise "expected a SHA-256 for #{key}" unless config.fetch(key).match?(/\A[0-9a-f]{64}\z/)
+end
 
 Dir.mktmpdir do |dir|
   # Exercise the actual selection and digest check. Stop at extraction.
@@ -20,16 +28,45 @@ Dir.mktmpdir do |dir|
     while [[ "$1" != "-o" ]]; do shift; done
     printf 'fixture' > "$2"
   SH
-  File.write("#{dir}/tar", "#!/bin/bash\nexit 41\n")
+  File.write("#{dir}/tar", <<~'SH')
+    #!/bin/bash
+    printf '%s\n' "$SPC_TOOLCHAIN" > "$RUNNER_TEMP/toolchain"
+    exit 41
+  SH
   File.chmod(0755, "#{dir}/curl", "#{dir}/tar")
-  checksum = Digest::SHA256.hexdigest("fixture")
-  [["", checksum, true], [pinned, "0" * 64, false], ["alternate", checksum, true]].each do |ref, digest, should_extract|
-    env = { "RUNNER_TEMP" => dir, "GITHUB_OUTPUT" => "#{dir}/output", "PATH" => "#{dir}:#{ENV.fetch("PATH")}",
-            "TESTED_SPC_REF" => pinned, "TESTED_SPC_SHA256" => digest, "SPC_REF_INPUT" => ref }
+  good, bad = Digest::SHA256.hexdigest("fixture"), "0" * 64
+  cases = [
+    # PHP, builder input, release tag, expected builder, result
+    ["8.1", "", "v-test", pinned, :extract],
+    ["8.3", pinned, "", pinned, :mismatch],
+    ["8.4", "alternate", "", "alternate", :extract],
+    ["8.6", "", "", trial, :extract],
+    ["8.6", trial, "", trial, :extract],
+    ["8.6", "", "", trial, :mismatch],
+    ["8.6", trial, "", trial, :mismatch],
+    ["8.6", pinned, "", nil, :refuse],
+    ["8.6", "", "v-test", nil, :refuse]
+  ]
+  cases.each do |php, ref, tag, expected, result|
+    %w[url output env toolchain].each { |file| File.write("#{dir}/#{file}", "") }
+    env = config.merge("RUNNER_TEMP" => dir, "GITHUB_OUTPUT" => "#{dir}/output", "GITHUB_ENV" => "#{dir}/env",
+                       "PATH" => "#{dir}:#{ENV.fetch("PATH")}", "PHP_VERSION" => php, "RELEASE_TAG" => tag,
+                       "SPC_REF_INPUT" => ref, "SPC_TOOLCHAIN" => workflow.fetch("env").fetch("SPC_TOOLCHAIN"),
+                       "TESTED_SPC_SHA256" => expected == pinned && result == :extract ? good : bad,
+                       "PHP86_SPC_SHA256" => expected == trial && result == :extract ? good : bad)
     output, status = Open3.capture2e(env, "bash", "-c", step.fetch("run"))
-    expected = ref.empty? ? pinned : ref
-    raise "wrong builder selected" unless File.read("#{dir}/url").strip.end_with?("/#{expected}/spc-linux-x86_64.tar.gz")
-    raise "incorrect verification result for #{expected}: #{output}" unless (status.exitstatus == 41) == should_extract && !status.success?
+    url = File.read("#{dir}/url").strip
+    if result == :refuse
+      raise "PHP #{php} must refuse #{ref} #{tag} before download" unless status.exitstatus == 1 && url.empty?
+      next
+    end
+    raise "PHP #{php} selected the wrong builder" unless url.end_with?("/#{expected}/spc-linux-x86_64.tar.gz")
+    raise "incorrect verification result for #{expected}: #{output}" unless status.exitstatus == (result == :extract ? 41 : 1)
+    next unless result == :extract
+    zig = php == "8.6" ? 'StaticPHP\Toolchain\ZigToolchain' : 'SPC\toolchain\ZigToolchain'
+    raise "wrong PHP #{php} toolchain at extraction" unless File.read("#{dir}/toolchain").strip == zig
+    exports = File.readlines("#{dir}/env", chomp: true).grep(/\ASPC_TOOLCHAIN=/)
+    raise "wrong PHP #{php} toolchain for later steps" unless exports == (php == "8.6" ? ["SPC_TOOLCHAIN=#{zig}"] : [])
   end
 end
 
@@ -78,4 +115,4 @@ Dir.mktmpdir do |dir|
   _output, status = Open3.capture2e(env, "bash", helper, "bash", "-c", '[[ -z ${SPC_GITHUB_API_TOKEN+x} ]] && exit 9')
   raise "failure or cleanup lost" unless status.exitstatus == 9 && Dir.empty?(dir)
 end
-puts "Builder pin, archive verification, API credential scope and cleanup verified"
+puts "Builder selection, archive verification, Zig setup, API credential scope and cleanup verified"

@@ -127,9 +127,11 @@ Actions → *Build static PHP* → *Run workflow*.
 |---|---|
 | `php-versions` | JSON array, default `["8.1","8.3","8.4"]` |
 | `release-tag` | **Leave empty to build and verify without publishing.** Set it to publish. |
-| `spc-ref` | Optional builder tag. An empty value selects the tested `static-php-cli` 2.8.5 and verifies its Linux archive against the pinned SHA-256. |
+| `spc-ref` | Optional builder tag. Leave empty to use the pinned and verified Linux archive for each PHP minor. |
 
-The Zig configuration uses the builder's v2 interface. Version 3.0.0 rejected that configuration before compilation. To evaluate another builder, set `spc-ref` explicitly and leave `release-tag` empty. When adopting a new default, update the tag and archive digest together after the full matrix passes. The builder version is independent of the PHP patch version compiled for each minor.
+**PHP 8.6 trial.** Select `["8.6"]` and leave both other inputs empty. The workflow builds the current 8.6 patch, runs the static ELF, module, Composer and PHPStan checks, then uploads a temporary Actions artifact and version record. Any matrix containing 8.6 is ineligible for publication. A release tag or a different builder override makes the 8.6 job fail before downloading the builder.
+
+The default minors keep static-php-cli 2.8.5. Its Micro patch failed on PHP 8.6.1. Only 8.6 uses the pinned 3.0.1 archive, its Zig class and its CLI package commands. The shared setup action still accepts 8.1, 8.3 and 8.4. When evaluating a new builder for those minors, leave `release-tag` empty and update the pin and digest together only after the full matrix passes.
 
 Setup and source downloads use the job's read-only GitHub token for public release lookups on `api.github.com`. Anonymous requests from hosted runners can exhaust GitHub's shared allowance. The token is available to curl through a temporary host-specific credentials file that is removed when the step exits. The build and its diagnostic uploads run without that file.
 

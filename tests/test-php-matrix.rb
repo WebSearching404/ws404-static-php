@@ -9,4 +9,10 @@ default = JSON.parse(inputs.fetch("php-versions").fetch("default"))
 raise "default release matrix is incomplete" unless default == %w[8.1 8.3 8.4]
 matrix = workflow.fetch("jobs").fetch("build").fetch("strategy").fetch("matrix")
 raise "custom dispatch matrix no longer used" unless matrix.fetch("php") == '${{ fromJSON(github.event.inputs.php-versions) }}'
-puts "Default release minors and custom dispatch input verified"
+%w[release-tag spc-ref].each do |name|
+  raise "#{name} must default to empty" unless inputs.fetch(name).fetch("default") == ""
+end
+publish = workflow.fetch("jobs").fetch("publish")
+guard = "${{ github.event.inputs.release-tag != '' && !contains(fromJSON(github.event.inputs.php-versions), '8.6') }}"
+raise "publishing must require a tag and exclude any matrix containing 8.6" unless publish.fetch("if") == guard
+puts "Default release minors, custom dispatch and PHP 8.6 publish guard verified"
