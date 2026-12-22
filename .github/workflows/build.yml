@@ -28,15 +28,15 @@ on:
   workflow_dispatch:
     inputs:
       php-versions:
-        description: 'JSON array of PHP versions to build, e.g. ["8.1","8.4"]'
+        description: 'JSON array of minors. Publishing 8.6 requires ["8.1","8.3","8.4","8.6"] with spc-ref empty.'
         required: false
-        default: '["8.1","8.4"]'
+        default: '["8.1","8.3","8.4"]'
       release-tag:
         description: 'Tag to publish (e.g. v1). Leave EMPTY to build and verify WITHOUT publishing.'
         required: false
         default: ''
       spc-ref:
-        description: 'static-php-cli release tag to build with. Empty = latest.'
+        description: 'Optional static-php-cli release tag. Leave empty for the tested builder.'
         required: false
         default: ''
 
@@ -66,7 +66,7 @@ env:
 
   # Asserted one-by-one after the build. `spc build` can succeed while silently omitting an
   # extension, and that failure is invisible until a plugin repo's CI breaks weeks later.
-  REQUIRED_MODULES: bcmath ctype curl dom fileinfo filter iconv json libxml mbstring openssl pcre Phar posix session SimpleXML sockets sodium tokenizer xml xmlreader xmlwriter zip zlib
+  REQUIRED_MODULES: bcmath ctype curl dom fileinfo filter iconv json libxml mbstring openssl pcntl pcre Phar posix session SimpleXML sockets sodium tokenizer xml xmlreader xmlwriter zip zlib
 
   # Zig instead of musl-cross-make - see the comment on the doctor step for why. The values
   # are PHP ::class strings, so the backslashes are literal and must survive YAML unquoted.
@@ -118,7 +118,7 @@ jobs:
       matrix:
         php: ${{ fromJSON(github.event.inputs.php-versions) }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
 
       # Every workflow_dispatch input and matrix value below is passed through `env:` rather
       # than interpolated into the script body. Dispatch already requires write access, so
@@ -128,19 +128,38 @@ jobs:
       - name: Resolve and fetch static-php-cli
         id: spc
         env:
-          GH_TOKEN: ${{ github.token }}
+          PHP_VERSION: ${{ matrix.php }}
+          PHP_VERSIONS: ${{ github.event.inputs.php-versions }}
+          RELEASE_TAG: ${{ github.event.inputs.release-tag }}
           SPC_REF_INPUT: ${{ github.event.inputs.spc-ref }}
+          TESTED_SPC_REF: '2.8.5'
+          TESTED_SPC_SHA256: 523ba4279c54c7a377156c0dd3a36adf92ee64b01e9a7f5e9e2ec084b8e458e5
+          PHP86_SPC_REF: '3.0.1'
+          PHP86_SPC_SHA256: 5997fa626bd625b48e677fce87e5be64183b53f3ac8cb3445c8fa187a47dbdc0
         run: |
           set -euo pipefail
-          ref="$SPC_REF_INPUT"
-          if [ -z "$ref" ]; then
-            ref="$(gh api repos/crazywhalecc/static-php-cli/releases/latest --jq .tag_name)"
+          python3 scripts/php_matrix.py
+          if [[ "$PHP_VERSION" == 8.6 ]]; then
+            if [[ "${SPC_REF_INPUT:-$PHP86_SPC_REF}" != "$PHP86_SPC_REF" ]]; then
+              echo "::error::PHP 8.6 requires the pinned builder. Leave spc-ref empty."
+              exit 1
+            fi
+            TESTED_SPC_REF="$PHP86_SPC_REF"
+            TESTED_SPC_SHA256="$PHP86_SPC_SHA256"
+            # v3 resolves the toolchain even for --version. Set it now and for later steps.
+            export SPC_TOOLCHAIN='StaticPHP\Toolchain\ZigToolchain'
+            printf 'SPC_TOOLCHAIN=%s\n' "$SPC_TOOLCHAIN" >> "$GITHUB_ENV"
           fi
+          ref="${SPC_REF_INPUT:-$TESTED_SPC_REF}"
+          archive="$RUNNER_TEMP/spc.tar.gz"
           printf 'Using static-php-cli %s\n' "$ref"
           printf 'ref=%s\n' "$ref" >> "$GITHUB_OUTPUT"
-          curl -fsSL --retry 3 -o /tmp/spc.tar.gz \
+          curl -fsSL --retry 3 -o "$archive" \
             "https://github.com/crazywhalecc/static-php-cli/releases/download/${ref}/spc-linux-x86_64.tar.gz"
-          tar -xzf /tmp/spc.tar.gz -C /tmp
+          if [[ "$ref" == "$TESTED_SPC_REF" ]]; then
+            printf '%s  %s\n' "$TESTED_SPC_SHA256" "$archive" | sha256sum -c -
+          fi
+          tar -xzf "$archive" -C /tmp
           chmod +x /tmp/spc
           /tmp/spc --version
 
@@ -163,20 +182,28 @@ jobs:
           ls -l "/lib/ld-musl-$(uname -m).so.1"
 
       - name: Install build prerequisites
+        env:
+          SPC_GITHUB_API_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
           # Print the full report even on success - a doctor that silently "fixed" something
           # unexpected is worth seeing in the log.
-          /tmp/spc doctor --auto-fix
+          bash scripts/with-github-api-access.sh /tmp/spc doctor --auto-fix
 
       - name: Download sources
         env:
           PHP_VERSION: ${{ matrix.php }}
+          SPC_GITHUB_API_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          /tmp/spc download --with-php="$PHP_VERSION" \
-            --for-extensions="$SPC_EXTENSIONS" \
-            --prefer-pre-built
+          if [[ "$PHP_VERSION" == 8.6 ]]; then
+            # Request just the CLI and its extensions using the v3 package names.
+            bash scripts/with-github-api-access.sh /tmp/spc download --with-php="$PHP_VERSION" \
+              --for-packages="php-cli,ext-${SPC_EXTENSIONS//,/,ext-}" --without-suggests --prefer-binary
+          else
+            bash scripts/with-github-api-access.sh /tmp/spc download --with-php="$PHP_VERSION" \
+              --for-extensions="$SPC_EXTENSIONS" --prefer-pre-built
+          fi
 
       # `--debug` because spc's default output prints only the FAILED COMMAND, not the
       # compiler error that caused it. A `make ... cli` that exits 2 is unactionable
@@ -184,7 +211,15 @@ jobs:
       # version) that paying for a second run just to see the message is the wrong trade.
       # The cost of always-on debug is log volume, which is free.
       - name: Build CLI
-        run: /tmp/spc build "$SPC_EXTENSIONS" --build-cli --debug
+        env:
+          PHP_VERSION: ${{ matrix.php }}
+        run: |
+          set -euo pipefail
+          if [[ "$PHP_VERSION" == 8.6 ]]; then
+            /tmp/spc build:php-cli "$SPC_EXTENSIONS" --dl-with-php="$PHP_VERSION" --dl-prefer-binary -vvv
+          else
+            /tmp/spc build "$SPC_EXTENSIONS" --build-cli --debug
+          fi
 
       # spc writes its full console and shell transcripts to log/ and, on failure, tells
       # you to go read them - but they live on the runner and die with it, so the message
@@ -214,12 +249,7 @@ jobs:
           # linked" - it is the absence of an INTERP program header. No interpreter means no
           # dynamic loader is consulted, which is what lets it run on a rootless container
           # with no matching shared libraries.
-          if readelf -l "$BIN" | grep -q INTERP; then
-            echo "::error::binary has a PT_INTERP segment - it is NOT self-contained"
-            readelf -l "$BIN" | grep -A2 INTERP
-            exit 1
-          fi
-          echo "no PT_INTERP - self-contained"
+          bash scripts/check-static-elf.sh "$BIN"
           if ldd "$BIN" 2>&1 | grep -qv 'not a dynamic executable'; then
             echo "ldd reports (informational):"; ldd "$BIN" 2>&1 || true
           fi
@@ -230,19 +260,25 @@ jobs:
         run: |
           set -euo pipefail
           BIN="$PWD/buildroot/bin/php"
-          "$BIN" -v
-          actual="$("$BIN" -v | head -1 | sed -E 's/^PHP ([0-9]+\.[0-9]+).*/\1/')"
-          if [ "$actual" != "$PHP_VERSION" ]; then
-            printf '::error::built PHP %s but asked for %s\n' "$actual" "$PHP_VERSION"; exit 1
+          version="$("$BIN" -v)"
+          printf '%s\n' "$version"
+          if [[ "$version" != "PHP $PHP_VERSION."* ]]; then
+            echo "::error::expected PHP $PHP_VERSION, got ${version%%$'\n'*}"
+            exit 1
           fi
-          "$BIN" -m
+          modules="$("$BIN" -m)"
+          printf '%s\n' "$modules"
           missing=''
           for m in $REQUIRED_MODULES; do
-            "$BIN" -m | grep -qix "$m" || missing="$missing $m"
+            grep -Fqix -- "$m" <<< "$modules" || missing="$missing $m"
           done
           if [ -n "$missing" ]; then
             echo "::error::static build is MISSING required modules:$missing"
-            echo "A static PHP cannot dlopen - these can never be added at runtime."
+            exit 1
+          fi
+          # mbregex is an mbstring feature, so it has no entry of its own in php -m.
+          if ! "$BIN" -r 'exit(function_exists("mb_ereg") ? 0 : 1);'; then
+            echo "::error::static build is missing mbregex"
             exit 1
           fi
           echo "all required modules present"
@@ -301,9 +337,19 @@ jobs:
           set -euo pipefail
           name="php-${PHP_VERSION}-cli-linux-x86_64.tar.gz"
           install -m 0755 buildroot/bin/php php
-          tar -czf "$name" php
+          bash scripts/package-binary.sh php "$name"
           sha="$(sha256sum "$name" | cut -d' ' -f1)"
-          full="$(./php -v | head -1)"
+          probe="$(mktemp -d)"
+          trap 'rm -rf -- "$probe"' EXIT
+          tar -xzf "$name" -C "$probe" php
+          patch="$("$probe/php" -r 'echo PHP_VERSION;')"
+          if [[ ! "$patch" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ || "${patch%.*}" != "$PHP_VERSION" ]]; then
+            echo "::error::packaged PHP does not report the requested stable version"
+            exit 1
+          fi
+          printf '%s %s %s\n' "$name" "$sha" "$patch" > "$name.version"
+          full="$("$probe/php" -v)"
+          IFS= read -r full <<< "$full"
           {
             echo "name=$name"
             echo "sha256=$sha"
@@ -311,10 +357,12 @@ jobs:
           } >> "$GITHUB_OUTPUT"
           echo "$name  $sha"
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: php-${{ matrix.php }}
-          path: ${{ steps.pkg.outputs.name }}
+          path: |
+            ${{ steps.pkg.outputs.name }}
+            ${{ steps.pkg.outputs.name }}.version
           if-no-files-found: error
           retention-days: 7
 
@@ -323,15 +371,18 @@ jobs:
     needs: build
     # Only when a tag was explicitly supplied. A plain dispatch builds and verifies and
     # publishes NOTHING, so the expensive path can be exercised without minting a release.
+    # Each build checks the matrix before fetching its builder. The release
+    # metadata check independently enforces the same policy on the downloaded set.
     if: ${{ github.event.inputs.release-tag != '' }}
     runs-on: ubuntu-24.04
     permissions:
       contents: write
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/download-artifact@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
           path: dist
+          pattern: php-*
           merge-multiple: true
 
       - name: Publish
@@ -339,8 +390,11 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           RELEASE_TAG: ${{ github.event.inputs.release-tag }}
           REPO: ${{ github.repository }}
+          PHP_VERSIONS: ${{ github.event.inputs.php-versions }}
+          SPC_REF_INPUT: ${{ github.event.inputs.spc-ref }}
         run: |
           set -euo pipefail
+          notes="$(mktemp "$RUNNER_TEMP/php-notes.XXXXXXXX")"
           cd dist && ls -l
           {
             echo "Static PHP CLI for linux-x86_64, built by this repo's own CI."
@@ -362,12 +416,7 @@ jobs:
             # (8.1.34). Derived by running the artifact itself rather than trusting a
             # build-time variable, so it describes what actually shipped.
             echo '```'
-            for f in *.tar.gz; do
-              minor="$(echo "$f" | sed -E 's/^php-([0-9]+\.[0-9]+)-.*/\1/')"
-              rm -rf _v && mkdir _v && tar -xzf "$f" -C _v
-              printf 'PHP-BUILT %s %s\n' "$minor" "$(_v/php -r 'echo PHP_VERSION;')"
-              rm -rf _v
-            done
+            python3 "$GITHUB_WORKSPACE/scripts/php-built-lines.py" "$PHP_VERSIONS"
             echo '```'
             echo
             echo "Prefer the digest GitHub publishes over this table - it is served by a"
@@ -375,10 +424,9 @@ jobs:
             echo
             printf '    gh api repos/%s/releases/tags/%s --jq ".assets[]|{name,digest}"\n' \
               "$REPO" "$RELEASE_TAG"
-          } > NOTES.md
-          cat NOTES.md
-          gh release create "$RELEASE_TAG" \
-            --repo "$REPO" \
+          } > "$notes"
+          cat "$notes"
+          bash "$GITHUB_WORKSPACE/scripts/publish-release.sh" "$RELEASE_TAG" \
             --title "Static PHP $RELEASE_TAG" \
-            --notes-file NOTES.md \
+            --notes-file "$notes" \
             ./*.tar.gz
