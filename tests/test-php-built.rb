@@ -9,8 +9,10 @@ root = File.expand_path("..", __dir__)
 jobs = YAML.load_file("#{root}/.github/workflows/build.yml").fetch("jobs")
 package = jobs.fetch("build").fetch("steps").find { |s| s["name"] == "Package" }.fetch("run")
 publish = jobs.fetch("publish").fetch("steps").find { |s| s["name"] == "Publish" }.fetch("run")
-legacy = %w[8.1 8.3 8.4]
-minors = legacy + ["8.6"]
+# Distinct patches expose a release that accidentally reuses one probe for every minor.
+versions = {"8.1" => "8.1.23", "8.3" => "8.3.19", "8.4" => "8.4.12", "8.6" => "8.6.7"}
+minors = versions.keys
+legacy = minors - ["8.6"]
 Dir.mktmpdir do |dir|
   build = "#{dir}/build"
   release = "#{dir}/release"
@@ -30,8 +32,8 @@ Dir.mktmpdir do |dir|
   File.write("#{build}/buildroot/bin/php", <<~'SH')
     #!/bin/sh
     case "$1" in
-      -v) echo "PHP $PHP_VERSION.7 (cli)" ;;
-      -r) [ "${PROBE_FAIL:-0}" = 0 ] || exit 5; printf '%s.7' "$PHP_VERSION" ;;
+      -v) echo "PHP $PROBE_VERSION (cli)" ;;
+      -r) [ "${PROBE_FAIL:-0}" = 0 ] || exit 5; printf '%s' "$PROBE_VERSION" ;;
       *) exit 1 ;;
     esac
   SH
@@ -40,15 +42,17 @@ Dir.mktmpdir do |dir|
   env = { "GITHUB_OUTPUT" => output, "GITHUB_WORKSPACE" => release, "RUNNER_TEMP" => dir,
           "CAPTURE" => "#{dir}/notes", "REPO" => "example/project", "RELEASE_TAG" => "v-test",
           "SPC_REF_INPUT" => "" }
-  _, status = Open3.capture2e(env.merge("PHP_VERSION" => "8.3", "PROBE_FAIL" => "1"), "bash", "-c", package, chdir: build)
+  failing = env.merge("PHP_VERSION" => "8.3", "PROBE_VERSION" => versions.fetch("8.3"), "PROBE_FAIL" => "1")
+  _, status = Open3.capture2e(failing, "bash", "-c", package, chdir: build)
   raise "failed version probe accepted" if status.success?
-  minors.each do |minor|
-    msg, status = Open3.capture2e(env.merge("PHP_VERSION" => minor), "bash", "-c", package, chdir: build)
+  versions.each do |minor, version|
+    probe = env.merge("PHP_VERSION" => minor, "PROBE_VERSION" => version)
+    msg, status = Open3.capture2e(probe, "bash", "-c", package, chdir: build)
     raise "package: #{msg}" unless status.success?
   end
   allowed = {"single" => ["8.3"], "legacy" => legacy, "full" => minors, "reordered" => minors.reverse}
   cases = allowed.keys + ["trial alone", "partial", "override", "missing record", "missing archive",
-                          "different bytes", "wrong minor", "unexpected archive", "duplicate minor"]
+                          "different bytes", "wrong minor", "ambiguous patch", "unexpected archive", "duplicate minor"]
   cases.each do |name|
     dist = "#{release}/dist"
     FileUtils.rm_rf(dist)
@@ -67,6 +71,11 @@ Dir.mktmpdir do |dir|
     when "missing archive" then FileUtils.rm(asset)
     when "different bytes" then File.open(asset, "ab") { |f| f << "." }
     when "wrong minor" then File.write(asset + ".version", File.read(asset + ".version").sub(/8\.6\.7$/, "8.4.7"))
+    when "ambiguous patch"
+      File.open(asset + ".version", "a") { |f| f.puts "8.6.8" }
+      # A bad final record must not emit the three earlier PHP-BUILT lines.
+      lines, _, result = Open3.capture3(env, "python3", "#{release}/scripts/php-built-lines.py", JSON.generate(selected), chdir: dist)
+      raise "ambiguous patch emitted metadata or succeeded" unless result.exitstatus == 1 && lines.empty?
     when "unexpected archive" then File.write("#{dist}/extra.tar.gz", "extra")
     when "duplicate minor" then selected = selected + ["8.3"]
     end
@@ -77,7 +86,7 @@ Dir.mktmpdir do |dir|
     raise "#{name}: #{msg}" unless status.success? == valid && File.exist?(env.fetch("CAPTURE")) == valid
     if valid
       records = File.readlines(env.fetch("CAPTURE"), chomp: true).grep(/^PHP-BUILT /)
-      raise "#{name}: patch records" unless records == selected.sort.map { |minor| "PHP-BUILT #{minor} #{minor}.7" }
+      raise "#{name}: patch records" unless records == selected.sort.map { |minor| "PHP-BUILT #{minor} #{versions.fetch(minor)}" }
     end
   end
   puts "Read-only packaging and #{cases.length} release metadata cases passed"
